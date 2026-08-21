@@ -108,8 +108,10 @@ data "aws_iam_policy_document" "github_deploy" {
     actions = [
       "bedrock-agentcore:CreateAgentRuntime",
       "bedrock-agentcore:CreateAgentRuntimeEndpoint",
+      "bedrock-agentcore:CreateWorkloadIdentity",
       "bedrock-agentcore:DeleteAgentRuntime",
       "bedrock-agentcore:DeleteAgentRuntimeEndpoint",
+      "bedrock-agentcore:DeleteWorkloadIdentity",
       "bedrock-agentcore:GetAgentRuntime",
       "bedrock-agentcore:ListTagsForResource",
       "bedrock-agentcore:TagResource",
