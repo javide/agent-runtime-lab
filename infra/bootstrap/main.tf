@@ -137,6 +137,7 @@ data "aws_iam_policy_document" "github_deploy" {
       "lambda:GetPolicy",
       "lambda:GetRuntimeManagementConfig",
       "lambda:ListTags",
+      "lambda:ListVersionsByFunction",
       "lambda:RemovePermission",
       "lambda:TagResource",
       "lambda:UntagResource",
