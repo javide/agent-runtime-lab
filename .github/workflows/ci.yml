@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # Protect both the initial actor and a different user attempting a re-run.
+    if: ${{ github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python environment
+        run: |
+          python -m pip install uv==0.8.22
+          uv sync --project app/VideoDigestAgent --extra dev --locked
+
+      - name: Test and lint Python
+        run: |
+          uv run --project app/VideoDigestAgent pytest tests
+          uv run --project app/VideoDigestAgent ruff check app functions scripts tests
+
+      - name: Check public tree for credentials and identifiers
+        run: |
+          uv run --project app/VideoDigestAgent python scripts/check_public_tree.py
+          uv run --project app/VideoDigestAgent python scripts/check_workflow_security.py
+
+      - name: Build deployable Python packages
+        run: uv run --project app/VideoDigestAgent python scripts/build_packages.py
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.14.6"
+          terraform_wrapper: false
+
+      - name: Validate Terraform
+        run: |
+          terraform fmt -check -recursive infra
+          terraform -chdir=infra/bootstrap init -backend=false -input=false
+          terraform -chdir=infra/bootstrap validate
+          terraform -chdir=infra/terraform init -backend=false -input=false
+          terraform -chdir=infra/terraform validate
+          terraform -chdir=infra/terraform test
