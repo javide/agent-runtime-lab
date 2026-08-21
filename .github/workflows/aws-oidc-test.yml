@@ -1,0 +1,22 @@
+name: Test AWS OIDC
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+
+jobs:
+  test-aws-connection:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.2.3
+        with:
+          role-to-assume: arn:aws:iam::984298470427:role/github-oidc-davide
+          aws-region: ap-southeast-2
+          allowed-account-ids: 984298470427
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
