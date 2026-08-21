@@ -109,9 +109,12 @@ data "aws_iam_policy_document" "scout" {
   }
 
   statement {
-    sid       = "InvokeRuntime"
-    actions   = ["bedrock-agentcore:InvokeAgentRuntime", "bedrock-agentcore:InvokeAgentRuntimeForUser"]
-    resources = [aws_bedrockagentcore_agent_runtime.video_digest.agent_runtime_arn]
+    sid     = "InvokeRuntime"
+    actions = ["bedrock-agentcore:InvokeAgentRuntime"]
+    resources = [
+      aws_bedrockagentcore_agent_runtime.video_digest.agent_runtime_arn,
+      "${aws_bedrockagentcore_agent_runtime.video_digest.agent_runtime_arn}/runtime-endpoint/*",
+    ]
   }
 
   statement {
