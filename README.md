@@ -2,8 +2,9 @@
 
 A small, production-shaped proof of concept using the [Strands Agents SDK](https://strandsagents.com/)
 on [Amazon Bedrock AgentCore Runtime](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agents-tools-runtime.html).
-Every morning at 07:30 Melbourne time it searches YouTube for a privately configured subject,
-uses an agent to reject incidental matches, and emails a digest through Amazon SES.
+Every morning at 07:30 Melbourne time it searches YouTube for privately configured subjects,
+uses an agent to reject incidental matches, and emails one combined digest through Amazon SES
+when it finds relevant videos.
 
 No real topic, email address, API key, AWS account ID, or long-lived AWS credential belongs in
 this repository. The manual verification workflows check the future public tree for common leaks.
@@ -12,7 +13,7 @@ this repository. The manual verification workflows check the future public tree 
 
 The surrounding automation is deliberately deterministic. Scheduling, API access, deduplication,
 state transitions, and email delivery do not need an LLM. The Strands agent has one narrow job:
-judge whether ambiguous title/description metadata is substantively about the monitored subject and
+judge whether ambiguous title/description metadata is substantively about a monitored subject and
 produce a cautious structured summary.
 
 If simple keyword matching is accurate enough for your subject, AgentCore is unnecessary and a
@@ -36,9 +37,9 @@ flowchart LR
     G[GitHub Actions OIDC] --> T[Terraform]
 ```
 
-The scout performs exactly one `search.list` request each day, looking back 72 hours to tolerate
-missed schedules. It stores video IDs for 90 days, so overlapping searches do not cause duplicate
-assessment or email. AgentCore is never invoked on an empty day.
+The scout performs one `search.list` request per configured subject, looking back 72 hours to
+tolerate missed schedules. It combines results by video ID, assesses new videos in batches, and
+sends at most one digest per Melbourne day. AgentCore is never invoked on an empty day.
 
 Read [the design and trade-offs](docs/architecture.md) for the state machine, failure semantics,
 security choices, and cost controls.
@@ -138,7 +139,7 @@ app/VideoDigestAgent/.venv/bin/python scripts/configure_private_config.py \
 
 It prompts for:
 
-1. the private YouTube search topic;
+1. the primary private YouTube search topic;
 2. the recipient email address;
 3. the verified SES sender address (press Enter to reuse the recipient); and
 4. the YouTube Data API v3 key.
@@ -147,6 +148,17 @@ Complete every verification email sent by SES. The parameter is stored at
 `/agent-runtime-lab/prod/private-config`. It is intentionally managed outside Terraform so its value
 never enters Terraform state or GitHub. It only needs to exist before the first scout invocation,
 not before Terraform creates the infrastructure.
+
+To add up to 15 more subjects, put one name per line in a local `private-topics.txt` file at the
+repository root. Git ignores this file. Append those names while preserving your current primary
+subject, addresses, and API key:
+
+```bash
+app/VideoDigestAgent/.venv/bin/python scripts/configure_private_config.py \
+  --add-topics-from private-topics.txt
+```
+
+The helper adds the names to `additional_search_topics` in the existing SecureString.
 
 ### 4. Derive the GitHub OIDC subject
 
@@ -248,7 +260,7 @@ If the test fails, check:
 - the Scheduler dead-letter queue URL returned by Terraform.
 
 See [operations](docs/operations.md) for retries, `DELIVERY_UNCERTAIN`, configuration changes, and
-teardown. Updating the topic, addresses, or YouTube key only requires rerunning the interactive SSM
+teardown. Updating the topics, addresses, or YouTube key only requires rerunning the SSM
 helper; it does not require a Terraform deployment.
 
 ## Local verification

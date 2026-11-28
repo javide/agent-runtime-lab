@@ -7,26 +7,31 @@ import json
 import logging
 import os
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 
 LOGGER = logging.getLogger(__name__)
 LOGGER.setLevel(logging.INFO)
 ACTIONABLE_STATUSES = {"DISCOVERED", "READY"}
+MAX_TOPICS = 16
+MAX_DIGEST_CANDIDATES = 160
 
 
 @dataclass(frozen=True)
 class ScoutConfig:
     youtube_api_key: str
-    search_topic: str
+    search_topics: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -40,7 +45,10 @@ def _services() -> Services:
     return Services(
         ssm=boto3.client("ssm"),
         table=boto3.resource("dynamodb").Table(os.environ["STATE_TABLE_NAME"]),
-        agentcore=boto3.client("bedrock-agentcore"),
+        agentcore=boto3.client(
+            "bedrock-agentcore",
+            config=Config(connect_timeout=5, read_timeout=240, retries={"total_max_attempts": 1}),
+        ),
     )
 
 
@@ -49,11 +57,19 @@ def load_config(ssm: Any, parameter_name: str) -> ScoutConfig:
 
     response = ssm.get_parameter(Name=parameter_name, WithDecryption=True)
     raw = json.loads(response["Parameter"]["Value"])
-    api_key = str(raw.get("youtube_api_key", "")).strip()
-    topic = str(raw.get("search_topic", "")).strip()
-    if not api_key or not topic:
+    api_key = raw.get("youtube_api_key")
+    primary = raw.get("search_topic")
+    additional = raw.get("additional_search_topics", [])
+    if not isinstance(api_key, str) or not api_key.strip() or not isinstance(additional, list):
         raise RuntimeError("private configuration is missing required scout fields")
-    return ScoutConfig(youtube_api_key=api_key, search_topic=topic)
+    if len(additional) >= MAX_TOPICS:
+        raise RuntimeError("private configuration contains too many search topics")
+    topics: dict[str, str] = {}
+    for topic in [primary, *additional]:
+        if not isinstance(topic, str) or not 1 <= len(topic.strip()) <= 300:
+            raise RuntimeError("private configuration contains an invalid search topic")
+        topics.setdefault(topic.strip().casefold(), topic.strip())
+    return ScoutConfig(youtube_api_key=api_key.strip(), search_topics=tuple(topics.values()))
 
 
 def _scheduled_time(event: dict[str, Any]) -> datetime:
@@ -67,8 +83,9 @@ def _scheduled_time(event: dict[str, Any]) -> datetime:
 
 
 def search_youtube(
-    config: ScoutConfig,
+    topic: str,
     *,
+    api_key: str,
     published_after: datetime,
     max_results: int,
     opener: Callable[..., Any] = urlopen,
@@ -82,8 +99,8 @@ def search_youtube(
             "order": "date",
             "maxResults": max_results,
             "publishedAfter": published_after.astimezone(UTC).isoformat().replace("+00:00", "Z"),
-            "q": config.search_topic,
-            "key": config.youtube_api_key,
+            "q": topic,
+            "key": api_key,
         }
     )
     request = Request(
@@ -95,7 +112,7 @@ def search_youtube(
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as error:
         raise RuntimeError(f"YouTube search failed with HTTP status {error.code}") from None
-    except URLError:
+    except (URLError, TimeoutError):
         raise RuntimeError("YouTube search failed because the endpoint was unavailable") from None
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise RuntimeError("YouTube search returned an invalid response") from None
@@ -144,35 +161,39 @@ def _candidate_from_item(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def list_actionable(table: Any, *, limit: int) -> list[dict[str, Any]]:
-    """Recover previously discovered/ready work before searching for more."""
+    """Recover work and suppress videos covered by successful or uncertain sends."""
 
     results: list[dict[str, Any]] = []
+    claimed_ids: set[str] = set()
     start_key: dict[str, Any] | None = None
-    while len(results) < limit:
+    while True:
         arguments: dict[str, Any] = {
-            "FilterExpression": "#status IN (:discovered, :ready)",
+            "ConsistentRead": True,
+            "FilterExpression": "#status IN (:discovered, :ready) OR begins_with(video_id, :digest)",
             "ExpressionAttributeNames": {"#status": "status"},
-            "ExpressionAttributeValues": {":discovered": "DISCOVERED", ":ready": "READY"},
+            "ExpressionAttributeValues": {
+                ":discovered": "DISCOVERED",
+                ":ready": "READY",
+                ":digest": "DIGEST#DAY#",
+            },
         }
         if start_key:
             arguments["ExclusiveStartKey"] = start_key
         response = table.scan(**arguments)
         for item in response.get("Items", []):
-            results.append(_candidate_from_item(item))
-            if len(results) >= limit:
-                break
+            if item["status"] in ACTIONABLE_STATUSES:
+                results.append(_candidate_from_item(item))
+            else:
+                claimed_ids.update(item["candidate_ids"])
         start_key = response.get("LastEvaluatedKey")
         if not start_key:
             break
-    return results
+    actionable = [item for item in results if item["video_id"] not in claimed_ids]
+    return sorted(actionable, key=lambda item: item["published_at"])[:limit]
 
 
-def discover_candidate(table: Any, candidate: dict[str, str], *, now: datetime) -> dict[str, Any] | None:
-    """Create a durable DISCOVERED record or recover its actionable existing state."""
-
-    existing = table.get_item(Key={"video_id": candidate["video_id"]}, ConsistentRead=True).get("Item")
-    if existing:
-        return _candidate_from_item(existing) if existing.get("status") in ACTIONABLE_STATUSES else None
+def discover_candidate(table: Any, candidate: dict[str, str], *, now: datetime) -> None:
+    """Create a durable DISCOVERED record if the video has never been seen."""
 
     item: dict[str, Any] = {
         **candidate,
@@ -182,12 +203,9 @@ def discover_candidate(table: Any, candidate: dict[str, str], *, now: datetime) 
     }
     try:
         table.put_item(Item=item, ConditionExpression="attribute_not_exists(video_id)")
-        return _candidate_from_item(item)
     except ClientError as error:
         if error.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
-    raced = table.get_item(Key={"video_id": candidate["video_id"]}, ConsistentRead=True).get("Item")
-    return _candidate_from_item(raced) if raced and raced.get("status") in ACTIONABLE_STATUSES else None
 
 
 def invoke_agentcore(
@@ -225,27 +243,28 @@ def invoke_agentcore(
 def run(event: dict[str, Any], services: Services) -> dict[str, Any]:
     """Execute one cost-gated scout run."""
 
-    max_candidates = min(10, max(1, int(os.getenv("MAX_CANDIDATES", "10"))))
     lookback_hours = min(168, max(1, int(os.getenv("LOOKBACK_HOURS", "72"))))
     now = _scheduled_time(event)
     scheduled_at = now.isoformat().replace("+00:00", "Z")
     execution_id = str(event.get("execution_id") or scheduled_at)
     config = load_config(services.ssm, os.environ["PRIVATE_CONFIG_PARAMETER"])
 
-    actionable = {item["video_id"]: item for item in list_actionable(services.table, limit=max_candidates)}
-    # Always perform the daily search, even when a delivery backlog already fills
-    # this run's bounded AgentCore batch. Fresh results remain durable for tomorrow.
-    fresh = search_youtube(
-        config,
+    search = partial(
+        search_youtube,
+        api_key=config.youtube_api_key,
         published_after=now - timedelta(hours=lookback_hours),
-        max_results=max_candidates,
+        max_results=10 if len(config.search_topics) == 1 else 5,
     )
-    for candidate in fresh:
-        discovered = discover_candidate(services.table, candidate, now=now)
-        if discovered and len(actionable) < max_candidates:
-            actionable[discovered["video_id"]] = discovered
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        fresh = {
+            candidate["video_id"]: candidate
+            for page in pool.map(search, config.search_topics)
+            for candidate in page
+        }
+    for candidate in fresh.values():
+        discover_candidate(services.table, candidate, now=now)
 
-    candidates = list(actionable.values())[:max_candidates]
+    candidates = list_actionable(services.table, limit=MAX_DIGEST_CANDIDATES)
     if not candidates:
         LOGGER.info("scout_completed status=no_candidates")
         return {"status": "no_candidates", "candidate_count": 0}

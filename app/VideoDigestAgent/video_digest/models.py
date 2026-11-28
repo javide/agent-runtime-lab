@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Annotated
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 
 class CandidateVideo(BaseModel):
@@ -57,8 +59,8 @@ class InvocationPayload(BaseModel):
 
     job: str
     execution_id: str = Field(min_length=1, max_length=200)
-    scheduled_at: str = Field(min_length=1, max_length=50)
-    candidates: list[CandidateVideo] = Field(min_length=1, max_length=10)
+    scheduled_at: AwareDatetime
+    candidates: list[CandidateVideo] = Field(min_length=1, max_length=160)
 
     @field_validator("job")
     @classmethod
@@ -71,11 +73,22 @@ class InvocationPayload(BaseModel):
 class PrivateConfig(BaseModel):
     """Private settings loaded from SSM and never returned to callers."""
 
-    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True, hide_input_in_errors=True)
 
     search_topic: str = Field(min_length=1, max_length=300)
+    additional_search_topics: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(
+        default_factory=list,
+        max_length=15,
+    )
     recipient_email: str = Field(min_length=3, max_length=320)
     sender_email: str = Field(min_length=3, max_length=320)
+
+    @property
+    def search_topics(self) -> tuple[str, ...]:
+        topics: dict[str, str] = {}
+        for topic in [self.search_topic, *self.additional_search_topics]:
+            topics.setdefault(topic.casefold(), topic)
+        return tuple(topics.values())
 
     @field_validator("recipient_email", "sender_email")
     @classmethod

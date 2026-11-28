@@ -5,6 +5,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any, Self
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import handler
 
@@ -46,9 +47,9 @@ def test_youtube_search_returns_bounded_metadata() -> None:
             }
         )
 
-    config = handler.ScoutConfig(youtube_api_key="test-api-key", search_topic="Example Research Subject")
     result = handler.search_youtube(
-        config,
+        "Example Research Subject",
+        api_key="test-api-key",
         published_after=datetime(2026, 8, 20, tzinfo=UTC),
         max_results=10,
         opener=opener,
@@ -56,6 +57,7 @@ def test_youtube_search_returns_bounded_metadata() -> None:
     assert result[0]["video_id"] == "abc123_-XYZ"
     assert "type=video" in captured_url
     assert "order=date" in captured_url
+    assert parse_qs(urlsplit(captured_url).query)["q"] == ["Example Research Subject"]
 
 
 def test_youtube_error_does_not_expose_url_or_api_key() -> None:
@@ -68,10 +70,10 @@ def test_youtube_error_does_not_expose_url_or_api_key() -> None:
             io.BytesIO(),
         )
 
-    config = handler.ScoutConfig(youtube_api_key="sensitive-value", search_topic="Private Subject")
     try:
         handler.search_youtube(
-            config,
+            "Private Subject",
+            api_key="sensitive-value",
             published_after=datetime(2026, 8, 20, tzinfo=UTC),
             max_results=10,
             opener=opener,
@@ -122,10 +124,10 @@ def test_agentcore_invocation_uses_long_deterministic_session_id() -> None:
     assert len(client.request["runtimeSessionId"]) >= 33
 
 
-def test_run_searches_daily_even_when_backlog_fills_batch(monkeypatch: Any) -> None:
+def test_run_searches_all_topics_and_invokes_once(monkeypatch: Any) -> None:
     monkeypatch.setenv("PRIVATE_CONFIG_PARAMETER", "/example/private-config")
     monkeypatch.setenv("AGENT_RUNTIME_ARN", "arn:aws:bedrock-agentcore:region:111111111111:runtime/example")
-    backlog = [
+    candidates = [
         {
             "video_id": f"video{i:06d}",
             "title": f"Example {i}",
@@ -136,32 +138,59 @@ def test_run_searches_daily_even_when_backlog_fills_batch(monkeypatch: Any) -> N
             "summary": "Stored summary",
             "confidence": 0.9,
         }
-        for i in range(10)
+        for i in range(12)
     ]
-    searched = False
+    searched: list[str] = []
+    discovered: dict[str, dict[str, Any]] = {}
+    invocations: list[list[dict[str, Any]]] = []
 
-    def fake_search(*_: object, **__: object) -> list[dict[str, str]]:
-        nonlocal searched
-        searched = True
-        return []
+    def fake_search(topic: str, **_: object) -> list[dict[str, str]]:
+        searched.append(topic)
+        return candidates[:7] if topic == "Example One" else candidates[6:]
 
-    monkeypatch.setattr(
-        handler,
-        "load_config",
-        lambda *_: handler.ScoutConfig(youtube_api_key="test-api-key", search_topic="Example Subject"),
-    )
-    monkeypatch.setattr(handler, "list_actionable", lambda *_args, **_kwargs: backlog)
+    def fake_invoke(*_: object, candidates: list[dict[str, Any]], **__: object) -> dict[str, Any]:
+        invocations.append(candidates)
+        return {"status": "sent", "candidate_count": len(candidates), "relevant_count": len(candidates)}
+
+    class Ssm:
+        def get_parameter(self, **_: object) -> dict[str, Any]:
+            return {
+                "Parameter": {
+                    "Value": json.dumps(
+                        {
+                            "youtube_api_key": "test-api-key",
+                            "search_topic": "Example One",
+                            "additional_search_topics": ["Example Two", "example one"],
+                        }
+                    )
+                }
+            }
+
+    monkeypatch.setattr(handler, "list_actionable", lambda *_, **__: list(discovered.values()))
     monkeypatch.setattr(handler, "search_youtube", fake_search)
     monkeypatch.setattr(
         handler,
-        "invoke_agentcore",
-        lambda *_args, **_kwargs: {
-            "status": "sent",
-            "candidate_count": 10,
-            "relevant_count": 10,
-        },
+        "discover_candidate",
+        lambda _, item, **__: discovered.setdefault(item["video_id"], item),
     )
+    monkeypatch.setattr(handler, "invoke_agentcore", fake_invoke)
 
-    services = handler.Services(ssm=object(), table=object(), agentcore=object())
+    services = handler.Services(ssm=Ssm(), table=object(), agentcore=object())
     handler.run({"scheduled_at": "2026-08-21T00:00:00Z"}, services)
-    assert searched is True
+    assert sorted(searched) == ["Example One", "Example Two"]
+    assert len(invocations) == 1
+    assert len(invocations[0]) == 12
+
+
+def test_claimed_videos_are_not_requeued_after_a_partial_state_update() -> None:
+    class Table:
+        def scan(self, **_: object) -> dict[str, Any]:
+            return {
+                "Items": [
+                    {"video_id": "DIGEST#DAY#2026-08-21", "status": "SENT", "candidate_ids": ["abc123_-XYZ"]},
+                    {"video_id": "abc123_-XYZ", "status": "READY", "title": "Sent", "published_at": "2026-08-20"},
+                    {"video_id": "abc456_-XYZ", "status": "READY", "title": "Queued", "published_at": "2026-08-20"},
+                ]
+            }
+
+    assert [item["video_id"] for item in handler.list_actionable(Table(), limit=10)] == ["abc456_-XYZ"]

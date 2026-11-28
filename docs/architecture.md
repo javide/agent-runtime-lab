@@ -4,34 +4,31 @@
 
 The scout Lambda is the deterministic control plane. EventBridge Scheduler invokes it at 07:30 in
 `Australia/Melbourne`, so daylight-saving changes do not shift the local time. The scout reads the
-private search topic and YouTube key, performs one API request, persists unseen candidates, and
-recovers unfinished work. It invokes AgentCore synchronously only when there is work.
+private search topics and YouTube key, performs one API request per topic, and persists unseen
+candidates by video ID. It invokes AgentCore synchronously only when there is new or unfinished work.
 
 AgentCore Runtime hosts a stateless Strands agent backed by Amazon Nova Micro. The model sees a
-maximum of ten bounded metadata records and returns Pydantic-validated structured decisions. It has
+maximum of five bounded metadata records per assessment and returns Pydantic-validated decisions. It has
 no tools, cannot choose the email recipient, and cannot alter infrastructure. Relevant decisions are
-persisted before SES is called, so a transient mail failure does not pay for a second model call.
+persisted before SES is called, so retrying mail can reuse the decisions.
 
 ## State transitions
 
 ```text
 new video -> DISCOVERED -> REJECTED
                         -> READY -> NOTIFIED
-                                 -> DELIVERY_UNCERTAIN
 ```
 
 - `DISCOVERED` means metadata is waiting for model assessment.
 - `REJECTED` is a terminal, non-relevant result.
 - `READY` contains a relevant decision and summary and can be retried without invoking the model.
 - `NOTIFIED` is terminal after a successful digest.
-- `DELIVERY_UNCERTAIN` is conservative duplicate prevention.
 
 SES does not accept a caller-provided idempotency key. Before sending, the runtime conditionally
-claims a digest record derived from the sorted video IDs. A normal SES error removes the claim and is
-safe to retry. If the process disappears after SES may have accepted the message but before state is
-committed, the next run marks the candidates `DELIVERY_UNCERTAIN` rather than risk repeated mail.
-That rare case requires inspecting SES/CloudWatch and updating or removing the affected DynamoDB
-records manually.
+claims one digest record for the Melbourne calendar date. It records the video IDs so the scout can
+suppress covered videos even after a partial state update. An explicit SES rejection releases the
+claim for retry. An ambiguous send keeps the claim in `SENDING` and requires manual review. New
+matches discovered after that day's digest are held for the next day.
 
 ## Agent safety boundary
 
@@ -52,6 +49,7 @@ One SSM Parameter Store Standard `SecureString` at
 ```json
 {
   "search_topic": "<private>",
+  "additional_search_topics": ["<private>", "<private>"],
   "recipient_email": "<private>",
   "sender_email": "<private>",
   "youtube_api_key": "<private>"
@@ -63,13 +61,14 @@ AWS-managed SSM KMS key. This POC does not require automatic rotation, cross-acc
 customer-managed key. Runtime roles receive only `ssm:GetParameter` for this path.
 
 The helper prompts interactively because command-line values can remain in shell history and process
-lists. GitHub does not need these four values at all.
+lists. GitHub does not need these values.
 
 ## Cost controls
 
-- One YouTube `search.list` call per day, without pagination.
+- One YouTube `search.list` call per subject without pagination, with up to five results each for
+  multiple subjects or ten for a single subject.
 - Lambda does the empty-result path; AgentCore and Bedrock are skipped.
-- At most ten candidates per AgentCore invocation.
+- At most 160 candidates per digest, including unfinished work, assessed in batches of up to five.
 - Nova Micro, temperature zero, structured output, 800-token output cap, no conversation memory.
 - AgentCore active-consumption billing with a 60-second idle timeout and five-minute maximum session.
 - Reproducible ARM64 CodeZip deployment; no container registry, NAT Gateway, VPC endpoints,

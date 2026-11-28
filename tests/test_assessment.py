@@ -35,7 +35,7 @@ def test_assessment_requires_exact_candidate_ids() -> None:
             )
 
     try:
-        assess_candidates("Example Research Subject", [candidate()], agent_factory=FakeAgent)
+        assess_candidates(("Example Research Subject", "Another Person"), [candidate()], agent_factory=FakeAgent)
     except RuntimeError as error:
         assert "decision set" in str(error)
     else:
@@ -62,7 +62,7 @@ def test_assessment_normalizes_bounded_text() -> None:
                 )
             )
 
-    decisions = assess_candidates("Example Research Subject", [item], agent_factory=FakeAgent)
+    decisions = assess_candidates(("Example Research Subject",), [item], agent_factory=FakeAgent)
     assert decisions[0].reason == "reason"
     assert decisions[0].summary == "summary"
 
@@ -86,6 +86,6 @@ def test_assessment_supplies_safe_fallback_for_empty_model_text() -> None:
                 )
             )
 
-    decision = assess_candidates("Example Research Subject", [item], agent_factory=FakeAgent)[0]
+    decision = assess_candidates(("Example Research Subject",), [item], agent_factory=FakeAgent)[0]
     assert decision.reason
     assert decision.summary

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from functools import lru_cache
 from typing import Any
 
 import boto3
@@ -12,7 +11,6 @@ import boto3
 from .models import PrivateConfig
 
 
-@lru_cache(maxsize=1)
 def load_private_config() -> PrivateConfig:
     """Load and validate the private SSM value without logging its contents."""
 

@@ -18,8 +18,9 @@ returns counts and a delivery status, never the private topic or address.
 - Inspect the EventBridge Scheduler DLQ for an invocation that exhausted two retries.
 - Inspect AgentCore Runtime logs for `job_completed` counts and status.
 - Inspect DynamoDB statuses. `READY` will retry email without another model call.
-- Treat `DELIVERY_UNCERTAIN` manually: determine whether SES accepted the prior message, then update
-  or delete only the affected candidate/digest records.
+- Treat `delivery_uncertain` manually: check the day's `DIGEST#DAY#YYYY-MM-DD` record and determine
+  whether SES accepted the message before making any state changes. Its candidate IDs stay suppressed
+  while the record is present. Older deployments used a `DELIVERY_UNCERTAIN` video status.
 
 Avoid logging or copying the decrypted SSM parameter during diagnosis.
 
@@ -32,9 +33,10 @@ app/VideoDigestAgent/.venv/bin/python scripts/configure_private_config.py \
   --region ap-southeast-2
 ```
 
-No application deployment is needed. If changing the sender, verify the new SES identity first. A
-topic change can encounter old state keyed by video ID; clear the table if you want a clean semantic
-history, understanding that old matches may then be emailed again.
+Use `--add-topics-from private-topics.txt` to append names without re-entering the key or addresses.
+No application deployment is needed for further configuration changes after deploying watchlist
+support. If changing the sender, verify the new SES identity first. Previously assessed video IDs
+retain their existing state after a topic change.
 
 ## Teardown
 

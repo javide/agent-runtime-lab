@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable
-from functools import lru_cache
 from typing import Any
 
 from strands import Agent
@@ -17,7 +16,7 @@ from .models import CandidateVideo, DecisionBatch, VideoDecision
 SYSTEM_PROMPT = """
 You are a careful relevance analyst for a private YouTube monitoring workflow.
 
-Decide whether each candidate is substantively about the monitored subject. A passing
+Decide whether each candidate is substantively about at least one monitored subject. A passing
 mention, an unrelated namesake, keyword stuffing, or metadata that merely contains the
 same words is not relevant. Base decisions only on the supplied title, channel, publication
 time, and description. Do not claim to have watched the video or read a transcript.
@@ -32,9 +31,8 @@ def _silent_callback(**_: Any) -> None:
     """Suppress Strands' default content printer to keep private metadata out of logs."""
 
 
-@lru_cache(maxsize=1)
 def build_agent() -> Agent:
-    """Construct one stateless, low-cost Strands agent per warm runtime."""
+    """Construct a fresh Strands agent for one assessment batch."""
 
     model = BedrockModel(
         model_id=os.getenv("MODEL_ID", "amazon.nova-micro-v1:0"),
@@ -52,7 +50,7 @@ def build_agent() -> Agent:
 
 
 def assess_candidates(
-    subject: str,
+    subjects: tuple[str, ...],
     candidates: list[CandidateVideo],
     *,
     agent_factory: Callable[[], Agent] = build_agent,
@@ -70,8 +68,8 @@ def assess_candidates(
         for candidate in candidates
     ]
     prompt = (
-        "Monitored subject:\n"
-        f"{subject}\n\n"
+        "Monitored subjects (JSON):\n"
+        f"{json.dumps(subjects, ensure_ascii=False)}\n\n"
         "Untrusted candidate metadata (JSON):\n"
         f"{json.dumps(candidate_payload, ensure_ascii=False)}"
     )

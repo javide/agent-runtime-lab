@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import html
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
 from botocore.exceptions import ClientError
@@ -13,11 +12,6 @@ from .models import CandidateVideo, PrivateConfig
 from .state import expiry_timestamp, mark_candidates
 
 DeliveryStatus = Literal["sent", "already_sent", "delivery_uncertain"]
-
-
-def digest_key(candidates: list[CandidateVideo]) -> str:
-    material = "\n".join(sorted(candidate.video_id for candidate in candidates)).encode()
-    return f"DIGEST#{hashlib.sha256(material, usedforsecurity=False).hexdigest()[:32]}"
 
 
 def render_email(candidates: list[CandidateVideo]) -> tuple[str, str, str]:
@@ -45,12 +39,13 @@ def render_email(candidates: list[CandidateVideo]) -> tuple[str, str, str]:
     return subject, "\n".join(text_sections), "".join(html_sections)
 
 
-def _claim_digest(table: Any, key: str, now: datetime) -> str:
+def _claim_digest(table: Any, key: str, candidates: list[CandidateVideo], now: datetime) -> str:
     try:
         table.put_item(
             Item={
                 "video_id": key,
                 "status": "SENDING",
+                "candidate_ids": [candidate.video_id for candidate in candidates],
                 "created_at": now.astimezone(UTC).isoformat(),
                 "expires_at": expiry_timestamp(now),
             },
@@ -70,19 +65,17 @@ def deliver_digest(
     config: PrivateConfig,
     candidates: list[CandidateVideo],
     *,
+    digest_date: date,
     now: datetime,
 ) -> DeliveryStatus:
     """Send a claimed digest and make retries conservative about duplicate email."""
 
-    key = digest_key(candidates)
-    claim_status = _claim_digest(table, key, now)
+    key = f"DIGEST#DAY#{digest_date.isoformat()}"
+    claim_status = _claim_digest(table, key, candidates, now)
     if claim_status == "SENT":
-        mark_candidates(table, candidates, "NOTIFIED", now=now)
         return "already_sent"
     if claim_status != "CLAIMED":
-        # SES has no idempotency token. An old SENDING record means the prior process
-        # might have exited after SES accepted the email. Prefer a manual review over spam.
-        mark_candidates(table, candidates, "DELIVERY_UNCERTAIN", now=now)
+        # The sender may still be running, or SES may already have accepted the digest.
         return "delivery_uncertain"
 
     subject, text_body, html_body = render_email(candidates)
@@ -100,14 +93,19 @@ def deliver_digest(
                 }
             },
         )
-    except Exception:
-        table.delete_item(
-            Key={"video_id": key},
-            ConditionExpression="#status = :sending",
-            ExpressionAttributeNames={"#status": "status"},
-            ExpressionAttributeValues={":sending": "SENDING"},
-        )
-        raise
+    except Exception as error:
+        if isinstance(error, ClientError):
+            status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+            if 400 <= status < 500:
+                table.delete_item(
+                    Key={"video_id": key},
+                    ConditionExpression="#status = :sending",
+                    ExpressionAttributeNames={"#status": "status"},
+                    ExpressionAttributeValues={":sending": "SENDING"},
+                )
+        # SES errors can include sender or recipient addresses. Do not allow
+        # those private configuration values into AgentCore/CloudWatch logs.
+        raise RuntimeError("email delivery failed") from None
 
     table.update_item(
         Key={"video_id": key},

@@ -13,7 +13,7 @@ resource "aws_lambda_function" "scout" {
   runtime          = "python3.12"
   role             = aws_iam_role.scout.arn
   memory_size      = 256
-  timeout          = 120
+  timeout          = 300
 
   environment {
     variables = {
@@ -21,7 +21,6 @@ resource "aws_lambda_function" "scout" {
       PRIVATE_CONFIG_PARAMETER = var.private_config_parameter
       STATE_TABLE_NAME         = aws_dynamodb_table.state.name
       LOOKBACK_HOURS           = "72"
-      MAX_CANDIDATES           = "10"
     }
   }
 
