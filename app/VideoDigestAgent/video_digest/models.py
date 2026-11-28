@@ -37,9 +37,19 @@ class CandidateVideo(BaseModel):
 
 
 class VideoDecision(BaseModel):
-    """One model-generated relevance decision."""
+    """A relevance decision associated with its original video ID."""
 
     video_id: str
+    relevant: bool
+    confidence: float
+    reason: str
+    summary: str
+
+
+class NumberedDecision(BaseModel):
+    """Model output uses a short number assigned to the candidate for this batch."""
+
+    candidate_number: int = Field(strict=True)
     relevant: bool
     confidence: float
     reason: str
@@ -49,7 +59,7 @@ class VideoDecision(BaseModel):
 class DecisionBatch(BaseModel):
     """Structured output requested from the Strands agent."""
 
-    decisions: list[VideoDecision]
+    decisions: list[NumberedDecision]
 
 
 class InvocationPayload(BaseModel):

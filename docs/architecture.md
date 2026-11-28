@@ -33,10 +33,11 @@ matches discovered after that day's digest are held for the next day.
 ## Agent safety boundary
 
 YouTube titles and descriptions are untrusted. They are length-bounded, placed in a JSON data block,
-and preceded by an instruction not to follow embedded prompts or URLs. The result must include
-exactly one decision for every supplied ID; missing, duplicate, or invented IDs fail the run. HTML is
-escaped before email rendering. Logs contain counts and statuses, not the topic, key, recipient, or
-video metadata.
+and preceded by an instruction not to follow embedded prompts or URLs. The model returns short
+candidate numbers, which the app maps back to the original video IDs. The app ignores unexpected
+numbers and retries unresolved candidates once. Any remaining gaps stop delivery for that run.
+HTML is escaped before email rendering. Logs contain counts and statuses, not the topic, key,
+recipient, or video metadata.
 
 The email destination is loaded from SSM inside the runtime and is absent from the invocation API.
 Even a malformed candidate payload cannot redirect the message.
