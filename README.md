@@ -38,8 +38,9 @@ flowchart LR
 ```
 
 The scout performs one `search.list` request per configured subject, looking back 72 hours to
-tolerate missed schedules. It combines results by video ID, assesses new videos in batches, and
-sends at most one digest per Melbourne day. AgentCore is never invoked on an empty day.
+tolerate missed schedules. It combines results by video ID, filters likely Shorts using YouTube's
+duration and aspect-ratio metadata, and assesses eligible videos in batches. It sends at most one
+digest per Melbourne day. AgentCore is never invoked when there are no eligible videos.
 
 Read [the design and trade-offs](docs/architecture.md) for the state machine, failure semantics,
 security choices, and cost controls.

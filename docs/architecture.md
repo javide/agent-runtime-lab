@@ -5,7 +5,7 @@
 The scout Lambda is the deterministic control plane. EventBridge Scheduler invokes it at 07:30 in
 `Australia/Melbourne`, so daylight-saving changes do not shift the local time. The scout reads the
 private search topics and YouTube key, performs one API request per topic, and persists unseen
-candidates by video ID. It invokes AgentCore synchronously only when there is new or unfinished work.
+candidates by video ID. The scout checks for Shorts before sending new or unfinished work to AgentCore.
 
 AgentCore Runtime hosts a stateless Strands agent backed by Amazon Nova Micro. The model sees a
 maximum of five bounded metadata records per assessment and returns Pydantic-validated decisions. It has
@@ -16,11 +16,14 @@ persisted before SES is called, so retrying mail can reuse the decisions.
 
 ```text
 new video -> DISCOVERED -> REJECTED
+                        -> EXCLUDED_SHORT
                         -> READY -> NOTIFIED
+                                 -> EXCLUDED_SHORT
 ```
 
 - `DISCOVERED` means metadata is waiting for model assessment.
 - `REJECTED` is a terminal, non-relevant result.
+- `EXCLUDED_SHORT` is a terminal format exclusion, including for videos waiting for delivery.
 - `READY` contains a relevant decision and summary and can be retried without invoking the model.
 - `NOTIFIED` is terminal after a successful digest.
 
@@ -68,7 +71,8 @@ lists. GitHub does not need these values.
 
 - One YouTube `search.list` call per subject without pagination, with up to five results each for
   multiple subjects or ten for a single subject.
-- Lambda does the empty-result path; AgentCore and Bedrock are skipped.
+- `videos.list` fetches duration and aspect ratio in batches of 50 pending video IDs.
+- Lambda skips AgentCore and Bedrock when there are no eligible videos.
 - At most 160 candidates per digest, including unfinished work, assessed in batches of up to five.
 - Nova Micro, temperature zero, structured output, 800-token output cap, no conversation memory.
 - AgentCore active-consumption billing with a 60-second idle timeout and five-minute maximum session.
@@ -88,6 +92,9 @@ than the daily Lambda/API path. Set an AWS Budget and billing alert before deplo
 - Assessment uses only YouTube search metadata, not transcripts or the video itself. Email copy says
   so explicitly.
 - YouTube search is relevance/date based and is not a guaranteed exhaustive index.
+- The public API does not supply a Shorts flag. The scout excludes videos reported as three minutes
+  or less when their aspect ratio is square, vertical, or unavailable. Short landscape videos with
+  a known ratio remain eligible. Videos without usable duration wait for a later run.
 - The three-day overlap plus durable IDs handles typical scheduler outages, not an outage longer than
   the lookback.
 - The fixed resource names make this a one-environment POC per account/Region.

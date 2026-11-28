@@ -6,18 +6,21 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from functools import partial
+from itertools import batched
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import boto3
+from boto3.dynamodb.conditions import Attr
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
@@ -26,6 +29,8 @@ LOGGER.setLevel(logging.INFO)
 ACTIONABLE_STATUSES = {"DISCOVERED", "READY"}
 MAX_TOPICS = 16
 MAX_DIGEST_CANDIDATES = 160
+MAX_SHORT_DURATION_SECONDS = 180
+YOUTUBE_DURATION = re.compile(r"P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?")
 
 
 @dataclass(frozen=True)
@@ -82,6 +87,27 @@ def _scheduled_time(event: dict[str, Any]) -> datetime:
     return datetime.now(UTC)
 
 
+def _youtube_items(endpoint: str, params: dict[str, str | int], opener: Callable[..., Any]) -> list[dict[str, Any]]:
+    operation = "search" if endpoint == "search" else "video details lookup"
+    request = Request(
+        f"https://www.googleapis.com/youtube/v3/{endpoint}?{urlencode(params)}",
+        headers={"Accept": "application/json", "User-Agent": "agent-runtime-lab/1.0"},
+    )
+    try:
+        with opener(request, timeout=10) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        raise RuntimeError(f"YouTube {operation} failed with HTTP status {error.code}") from None
+    except (URLError, TimeoutError):
+        raise RuntimeError(f"YouTube {operation} failed because the endpoint was unavailable") from None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise RuntimeError(f"YouTube {operation} returned an invalid response") from None
+    items = payload.get("items", []) if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        raise TypeError(f"YouTube {operation} returned an invalid response")
+    return items
+
+
 def search_youtube(
     topic: str,
     *,
@@ -90,9 +116,10 @@ def search_youtube(
     max_results: int,
     opener: Callable[..., Any] = urlopen,
 ) -> list[dict[str, str]]:
-    """Search public metadata once, sanitizing all external errors before logging."""
+    """Search public metadata once, without pagination."""
 
-    query = urlencode(
+    items = _youtube_items(
+        "search",
         {
             "part": "snippet",
             "type": "video",
@@ -101,24 +128,12 @@ def search_youtube(
             "publishedAfter": published_after.astimezone(UTC).isoformat().replace("+00:00", "Z"),
             "q": topic,
             "key": api_key,
-        }
+        },
+        opener,
     )
-    request = Request(
-        f"https://www.googleapis.com/youtube/v3/search?{query}",
-        headers={"Accept": "application/json", "User-Agent": "agent-runtime-lab/1.0"},
-    )
-    try:
-        with opener(request, timeout=10) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except HTTPError as error:
-        raise RuntimeError(f"YouTube search failed with HTTP status {error.code}") from None
-    except (URLError, TimeoutError):
-        raise RuntimeError("YouTube search failed because the endpoint was unavailable") from None
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        raise RuntimeError("YouTube search returned an invalid response") from None
 
     candidates: list[dict[str, str]] = []
-    for item in payload.get("items", []):
+    for item in items:
         video_id = str(item.get("id", {}).get("videoId", ""))
         snippet = item.get("snippet", {})
         if len(video_id) != 11 or not all(character.isalnum() or character in "-_" for character in video_id):
@@ -137,6 +152,56 @@ def search_youtube(
             }
         )
     return candidates
+
+
+def _is_short(item: dict[str, Any]) -> bool | None:
+    duration = (item.get("contentDetails") or {}).get("duration")
+    match = YOUTUBE_DURATION.fullmatch(duration) if isinstance(duration, str) else None
+    if not match:
+        return None
+    days, hours, minutes, seconds = (int(value or 0) for value in match.groups())
+    total_seconds = days * 86_400 + hours * 3_600 + minutes * 60 + seconds
+    if total_seconds == 0:
+        return None
+    if total_seconds > MAX_SHORT_DURATION_SECONDS:
+        return False
+
+    player = item.get("player") or {}
+    try:
+        width = int(player.get("embedWidth", 0))
+        height = int(player.get("embedHeight", 0))
+    except (TypeError, ValueError):
+        return True
+    # A video of three minutes or less needs a known landscape ratio to pass.
+    if width <= 0 or height <= 0:
+        return True
+    return width <= height
+
+
+def classify_shorts(
+    video_ids: list[str], *, api_key: str, opener: Callable[..., Any] = urlopen
+) -> dict[str, bool]:
+    """Look up duration and aspect ratio in batches; leave unavailable videos unclassified."""
+
+    result: dict[str, bool] = {}
+    for batch in batched(video_ids, 50):
+        items = _youtube_items(
+            "videos",
+            {
+                "part": "contentDetails,player",
+                "fields": "items(id,contentDetails/duration,player(embedWidth,embedHeight))",
+                "id": ",".join(batch),
+                "maxWidth": 1024,
+                "maxHeight": 1024,
+                "key": api_key,
+            },
+            opener,
+        )
+        for item in items:
+            video_id = item.get("id")
+            if video_id in batch and (is_short := _is_short(item)) is not None:
+                result[video_id] = is_short
+    return result
 
 
 def _json_number(value: Any) -> float | None:
@@ -208,6 +273,21 @@ def discover_candidate(table: Any, candidate: dict[str, str], *, now: datetime) 
             raise
 
 
+def exclude_short(table: Any, video_id: str) -> None:
+    """Record the exclusion without changing any candidate that has already been processed."""
+
+    try:
+        table.update_item(
+            Key={"video_id": video_id},
+            UpdateExpression="SET #status = :excluded",
+            ConditionExpression=Attr("status").is_in(sorted(ACTIONABLE_STATUSES)),
+            ExpressionAttributeNames={"#status": "status"},
+            ExpressionAttributeValues={":excluded": "EXCLUDED_SHORT"},
+        )
+    except table.meta.client.exceptions.ConditionalCheckFailedException:
+        pass
+
+
 def invoke_agentcore(
     client: Any,
     runtime_arn: str,
@@ -264,7 +344,22 @@ def run(event: dict[str, Any], services: Services) -> dict[str, Any]:
     for candidate in fresh.values():
         discover_candidate(services.table, candidate, now=now)
 
-    candidates = list_actionable(services.table, limit=MAX_DIGEST_CANDIDATES)
+    pending = list_actionable(services.table, limit=MAX_DIGEST_CANDIDATES)
+    formats = classify_shorts([item["video_id"] for item in pending], api_key=config.youtube_api_key)
+    candidates = []
+    for item in pending:
+        video_id = item["video_id"]
+        is_short = formats.get(video_id)
+        if is_short is True:
+            exclude_short(services.table, video_id)
+        elif is_short is False:
+            candidates.append(item)
+    if pending:
+        LOGGER.info(
+            "scout_video_filter shorts_excluded=%d metadata_unavailable=%d",
+            sum(formats.values()),
+            len(pending) - len(formats),
+        )
     if not candidates:
         LOGGER.info("scout_completed status=no_candidates")
         return {"status": "no_candidates", "candidate_count": 0}
